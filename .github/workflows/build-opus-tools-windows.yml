@@ -1,0 +1,329 @@
+name: Build opus-tools Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream xiph/opus-tools ref, for example master, v0.2, or a commit. Empty means master."
+        required: false
+        type: string
+      opus_tag:
+        description: "Upstream xiph/opus release tag, for example v1.6.1. Empty means latest stable tag."
+        required: false
+        type: string
+      force:
+        description: "Rebuild and replace release assets if the GitHub release already exists."
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "41 2 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: opus-tools-windows-${{ github.event.inputs.ref || 'master' }}-${{ github.event.inputs.opus_tag || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-release:
+    name: Resolve upstream versions
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      upstream_ref: ${{ steps.release.outputs.upstream_ref }}
+      commit: ${{ steps.release.outputs.commit }}
+      opus_tools_version: ${{ steps.release.outputs.opus_tools_version }}
+      opus_tag: ${{ steps.release.outputs.opus_tag }}
+      opus_version: ${{ steps.release.outputs.opus_version }}
+      libopusenc_tag: ${{ steps.release.outputs.libopusenc_tag }}
+      opusfile_tag: ${{ steps.release.outputs.opusfile_tag }}
+      source_url: ${{ steps.release.outputs.source_url }}
+      should_build: ${{ steps.release.outputs.should_build }}
+      release_exists: ${{ steps.release.outputs.release_exists }}
+    steps:
+      - name: Resolve target refs
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+          INPUT_OPUS_TAG: ${{ github.event.inputs.opus_tag }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+
+          upstream_ref="${INPUT_REF:-master}"
+          git clone https://github.com/xiph/opus-tools.git opus-tools-meta
+          pushd opus-tools-meta >/dev/null
+          git checkout "$upstream_ref"
+          commit="$(git rev-parse HEAD)"
+          opus_tools_version="$(git describe --tags --always | sed 's/^v//')"
+          popd >/dev/null
+
+          resolve_latest_tag() {
+            local repo="$1"
+            curl --fail --silent --show-error \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${repo}/tags?per_page=30" \
+              | jq -r '.[].name' \
+              | grep -E '^v[0-9]+(\.[0-9]+)+$' \
+              | sort -V \
+              | tail -n 1
+          }
+
+          opus_tag="${INPUT_OPUS_TAG:-$(resolve_latest_tag xiph/opus)}"
+          libopusenc_tag="$(resolve_latest_tag xiph/libopusenc)"
+          opusfile_tag="$(resolve_latest_tag xiph/opusfile)"
+
+          if [ -z "$opus_tag" ] || [ -z "$libopusenc_tag" ] || [ -z "$opusfile_tag" ]; then
+            echo "Could not resolve upstream Xiph library tags." >&2
+            exit 1
+          fi
+
+          opus_version="${opus_tag#v}"
+          tag="${opus_tools_version}-libopus-${opus_version}"
+          source_url="https://github.com/xiph/opus-tools/commit/${commit}"
+
+          release_exists=false
+          should_build=true
+
+          if curl --fail --silent --show-error --retry 5 --retry-delay 2 --retry-all-errors \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" >/dev/null; then
+            release_exists=true
+            if [ "${FORCE:-false}" != "true" ]; then
+              should_build=false
+            fi
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "upstream_ref=$upstream_ref"
+            echo "commit=$commit"
+            echo "opus_tools_version=$opus_tools_version"
+            echo "opus_tag=$opus_tag"
+            echo "opus_version=$opus_version"
+            echo "libopusenc_tag=$libopusenc_tag"
+            echo "opusfile_tag=$opusfile_tag"
+            echo "source_url=$source_url"
+            echo "release_exists=$release_exists"
+            echo "should_build=$should_build"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "opus-tools: $opus_tools_version ($commit)"
+          echo "libopus: $opus_tag"
+          echo "libopusenc: $libopusenc_tag"
+          echo "opusfile: $opusfile_tag"
+          echo "Release tag: $tag"
+          echo "Release exists: $release_exists"
+          echo "Should build: $should_build"
+
+  build-windows:
+    name: Build Windows x64 package
+    needs: resolve-release
+    if: needs.resolve-release.outputs.should_build == 'true'
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout automation repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            make
+            autoconf
+            automake
+            libtool
+            m4
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-libogg
+            mingw-w64-x86_64-flac
+
+      - name: Build static libopus, libopusenc, and opusfile
+        env:
+          OPUS_TAG: ${{ needs.resolve-release.outputs.opus_tag }}
+          LIBOPUSENC_TAG: ${{ needs.resolve-release.outputs.libopusenc_tag }}
+          OPUSFILE_TAG: ${{ needs.resolve-release.outputs.opusfile_tag }}
+        run: |
+          set -euo pipefail
+
+          PREFIX="$(pwd)/deps"
+          mkdir -p "$PREFIX"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:/mingw64/lib/pkgconfig"
+
+          git clone --branch "$OPUS_TAG" --depth 1 https://github.com/xiph/opus.git src-opus
+          pushd src-opus >/dev/null
+          ./autogen.sh
+          ./configure \
+            --prefix="$PREFIX" \
+            --host=x86_64-w64-mingw32 \
+            --enable-static \
+            --disable-shared \
+            --disable-doc \
+            --disable-extra-programs
+          make -j"$(nproc)"
+          make install
+          popd >/dev/null
+
+          git clone --branch "$LIBOPUSENC_TAG" --depth 1 https://github.com/xiph/libopusenc.git src-libopusenc
+          pushd src-libopusenc >/dev/null
+          ./autogen.sh
+          ./configure \
+            --prefix="$PREFIX" \
+            --host=x86_64-w64-mingw32 \
+            --enable-static \
+            --disable-shared \
+            --disable-doc \
+            --disable-examples
+          make -j"$(nproc)"
+          make install
+          popd >/dev/null
+
+          git clone --branch "$OPUSFILE_TAG" --depth 1 https://github.com/xiph/opusfile.git src-opusfile
+          pushd src-opusfile >/dev/null
+          ./autogen.sh
+          ./configure \
+            --prefix="$PREFIX" \
+            --host=x86_64-w64-mingw32 \
+            --enable-static \
+            --disable-shared \
+            --disable-http \
+            --disable-doc \
+            --disable-examples
+          make -j"$(nproc)"
+          make install
+          popd >/dev/null
+
+      - name: Build static opus-tools
+        env:
+          COMMIT: ${{ needs.resolve-release.outputs.commit }}
+        run: |
+          set -euo pipefail
+
+          PREFIX="$(pwd)/deps"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:/mingw64/lib/pkgconfig"
+
+          git clone https://github.com/xiph/opus-tools.git src-opus-tools
+          cd src-opus-tools
+          git checkout "$COMMIT"
+          git rev-parse HEAD > ../opus-tools-commit.txt
+
+          ./autogen.sh
+          ./configure \
+            --host=x86_64-w64-mingw32 \
+            --disable-stack-protector \
+            --disable-pie \
+            PKG_CONFIG="pkg-config --static" \
+            CFLAGS="-O3 -DFLAC__NO_DLL" \
+            LDFLAGS="-static -static-libgcc"
+
+          make -j"$(nproc)" opusenc.exe opusdec.exe opusinfo.exe LDFLAGS="-all-static -static -static-libgcc"
+
+      - name: Verify binaries and package
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          UPSTREAM_REF: ${{ needs.resolve-release.outputs.upstream_ref }}
+          OPUS_TOOLS_VERSION: ${{ needs.resolve-release.outputs.opus_tools_version }}
+          OPUS_TAG: ${{ needs.resolve-release.outputs.opus_tag }}
+          LIBOPUSENC_TAG: ${{ needs.resolve-release.outputs.libopusenc_tag }}
+          OPUSFILE_TAG: ${{ needs.resolve-release.outputs.opusfile_tag }}
+          SOURCE_URL: ${{ needs.resolve-release.outputs.source_url }}
+        run: |
+          set -euo pipefail
+
+          for exe in opusenc.exe opusdec.exe opusinfo.exe; do
+            test -f "src-opus-tools/$exe"
+            echo "=== $exe --version ==="
+            "src-opus-tools/$exe" --version
+            echo "=== $exe DLL imports ==="
+            dlls="$(objdump -p "src-opus-tools/$exe" | awk '/DLL Name:/ { print $3 }')"
+            echo "$dlls"
+            if echo "$dlls" | grep -Eiq 'lib(gcc|winpthread|opus|ogg|flac|ssp)'; then
+              echo "Unexpected non-system DLL dependency found in $exe" >&2
+              exit 1
+            fi
+          done
+
+          commit="$(tr -d '\r\n' < opus-tools-commit.txt)"
+          package_root="artifacts/opus-tools-${TAG}-x64"
+          mkdir -p "$package_root"
+          cp src-opus-tools/opusenc.exe "$package_root/"
+          cp src-opus-tools/opusdec.exe "$package_root/"
+          cp src-opus-tools/opusinfo.exe "$package_root/"
+          cp src-opus-tools/COPYING "$package_root/COPYING.txt"
+
+          cat > "$package_root/BUILD_INFO.txt" <<EOF
+          opus-tools Windows x64 static build
+          Upstream ref: ${UPSTREAM_REF}
+          Upstream opus-tools version: ${OPUS_TOOLS_VERSION}
+          Upstream opus-tools commit: ${commit}
+          Upstream source: ${SOURCE_URL}
+          Bundled libopus: ${OPUS_TAG}
+          Bundled libopusenc: ${LIBOPUSENC_TAG}
+          Bundled opusfile: ${OPUSFILE_TAG}
+          Build OS: windows-2022
+          Build environment: MSYS2 MINGW64 (static link, FLAC enabled)
+          Built at UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+
+          powershell.exe -NoLogo -NoProfile -Command "Compress-Archive -Path '${package_root}/*' -DestinationPath 'opus-tools-${TAG}-x64.zip' -Force"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opus-tools-${{ needs.resolve-release.outputs.tag }}-x64
+          path: opus-tools-${{ needs.resolve-release.outputs.tag }}-x64.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          OPUS_TOOLS_VERSION: ${{ needs.resolve-release.outputs.opus_tools_version }}
+          OPUS_VERSION: ${{ needs.resolve-release.outputs.opus_version }}
+          LIBOPUSENC_TAG: ${{ needs.resolve-release.outputs.libopusenc_tag }}
+          OPUSFILE_TAG: ${{ needs.resolve-release.outputs.opusfile_tag }}
+          SOURCE_URL: ${{ needs.resolve-release.outputs.source_url }}
+          RELEASE_EXISTS: ${{ needs.resolve-release.outputs.release_exists }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $asset = "opus-tools-$env:TAG-x64.zip"
+          $notes = @"
+          Automated static Windows x64 build of official xiph/opus-tools $env:OPUS_TOOLS_VERSION with libopus $env:OPUS_VERSION.
+
+          - opus-tools source: $env:SOURCE_URL
+          - libopus: v$env:OPUS_VERSION
+          - libopusenc: $env:LIBOPUSENC_TAG
+          - opusfile: $env:OPUSFILE_TAG
+
+          Contents include statically linked opusenc.exe, opusdec.exe, opusinfo.exe, COPYING.txt, and BUILD_INFO.txt.
+          "@
+
+          if ($env:RELEASE_EXISTS -eq "true") {
+            gh release upload $env:TAG $asset --clobber
+          } else {
+            gh release create $env:TAG $asset --title "opus-tools $env:OPUS_TOOLS_VERSION (libopus $env:OPUS_VERSION) Windows x64" --notes $notes
+          }
+
+  already-built:
+    name: Already built
+    needs: resolve-release
+    if: needs.resolve-release.outputs.should_build != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report skipped build
+        run: |
+          echo "GitHub release ${{ needs.resolve-release.outputs.tag }} already exists. Use workflow_dispatch force=true to rebuild."
