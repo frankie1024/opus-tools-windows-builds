@@ -244,8 +244,12 @@ jobs:
 
           for exe in opusenc.exe opusdec.exe opusinfo.exe; do
             test -f "src-opus-tools/$exe"
-            echo "=== $exe --version ==="
-            "src-opus-tools/$exe" --version
+            echo "=== $exe version ==="
+            if [ "$exe" = "opusinfo.exe" ]; then
+              "src-opus-tools/$exe" -V
+            else
+              "src-opus-tools/$exe" --version
+            fi
             echo "=== $exe DLL imports ==="
             dlls="$(objdump -p "src-opus-tools/$exe" | awk '/DLL Name:/ { print $3 }')"
             echo "$dlls"
